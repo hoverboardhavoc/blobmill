@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Auto-decompile pipeline for esp32c3/libphy.a.
+#
+# For each unprocessed upstream commit that touched the target archive
+# (oldest first, bounded by MAX_COMMITS_PER_RUN), this script:
+#   1. extracts the .a archive's .o members with `ar x`,
+#   2. runs Ghidra headless on each .o, dumping per-function .c via
+#      scripts/DecompileDump.py (Jython postScript — bypasses Ghidra's
+#      OSGi-based Java compilation path, which fails under JDK 21 with
+#      osgi.ee=UNKNOWN),
+#   3. for each function, compares the new decompiled body to the existing
+#      file (header stripped). If the body is identical the existing file
+#      is left untouched (its header keeps pointing at the older upstream
+#      commit where the body last actually changed). Otherwise the file is
+#      rewritten with a new header naming THIS commit.
+#   4. removes files for functions no longer present,
+#   5. commits + pushes one commit per upstream commit.
+set -euo pipefail
+
+UPSTREAM_REPO="espressif/esp-phy-lib"
+UPSTREAM_URL="https://github.com/${UPSTREAM_REPO}.git"
+TARGET_FILE="esp32c3/libphy.a"
+OUTPUT_DIR="esp32c3/libphy"
+MAX_COMMITS_PER_RUN="${MAX_COMMITS_PER_RUN:-3}"
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+UPSTREAM_DIR="${UPSTREAM_DIR:-/tmp/upstream}"
+GHIDRA_HOME="${GHIDRA_HOME:?GHIDRA_HOME must be set}"
+
+mkdir -p "$REPO_ROOT/processed" "$REPO_ROOT/$OUTPUT_DIR"
+
+log() { printf '[process.sh] %s\n' "$*" >&2; }
+
+# Defensive sync to true remote tip. Mitigates a race where actions/checkout
+# fetched while a prior run's final push was still propagating, leaving us
+# with stale processed/*.done state and causing duplicate work + push reject.
+if [ -d "$REPO_ROOT/.git" ]; then
+    log "syncing local main to origin/main (defensive against checkout race)"
+    git -C "$REPO_ROOT" fetch --quiet origin main || true
+    git -C "$REPO_ROOT" reset --hard origin/main || true
+fi
+
+# Strip our /* ... */ header (lines 1..first line equal to ' */').
+strip_header() {
+    awk '
+        NR==1 && /^\/\*$/ { in_h=1; next }
+        in_h==1 { if ($0==" */") in_h=0; next }
+        { print }
+    ' "$1"
+}
+
+# Clone or update upstream
+if [ -d "$UPSTREAM_DIR/.git" ]; then
+    log "fetching upstream"
+    git -C "$UPSTREAM_DIR" fetch --quiet origin
+    default_ref="$(git -C "$UPSTREAM_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/master)"
+    git -C "$UPSTREAM_DIR" checkout -q "${default_ref#refs/remotes/}"
+else
+    log "cloning upstream $UPSTREAM_URL -> $UPSTREAM_DIR"
+    git clone --quiet "$UPSTREAM_URL" "$UPSTREAM_DIR"
+fi
+
+# List commits touching the target file, oldest first.
+mapfile -t COMMITS < <(git -C "$UPSTREAM_DIR" log --reverse --pretty=format:%H -- "$TARGET_FILE")
+log "${#COMMITS[@]} upstream commits touch $TARGET_FILE"
+
+processed_count=0
+for sha in "${COMMITS[@]}"; do
+    if [ "$processed_count" -ge "$MAX_COMMITS_PER_RUN" ]; then
+        log "Reached MAX_COMMITS_PER_RUN=$MAX_COMMITS_PER_RUN, stopping"
+        break
+    fi
+    done_file="$REPO_ROOT/processed/${sha}.done"
+    if [ -f "$done_file" ]; then
+        continue
+    fi
+
+    log "Processing upstream $sha"
+    date_iso="$(git -C "$UPSTREAM_DIR" show -s --format=%ci "$sha")"
+    date_short="${date_iso%% *}"
+    subject="$(git -C "$UPSTREAM_DIR" show -s --format=%s "$sha")"
+
+    git -C "$UPSTREAM_DIR" checkout -q "$sha"
+
+    blob_path="$UPSTREAM_DIR/$TARGET_FILE"
+    if [ ! -f "$blob_path" ]; then
+        log "Target $TARGET_FILE missing at $sha; marking processed (no-op)"
+        touch "$done_file"
+        cd "$REPO_ROOT"
+        git add "processed/${sha}.done"
+        git commit -m "decompile: upstream $sha ($date_short) — target file absent" \
+                   -m "Upstream commit: https://github.com/${UPSTREAM_REPO}/commit/$sha" \
+                   -m "Upstream subject: $subject"
+        git push origin HEAD
+        processed_count=$((processed_count + 1))
+        continue
+    fi
+
+    # Extract members and decompile each
+    rm -rf /tmp/members /tmp/new_decomp /tmp/proj
+    mkdir -p /tmp/members /tmp/new_decomp /tmp/proj
+    cp "$blob_path" /tmp/blob.a
+    ( cd /tmp/members && ar x /tmp/blob.a )
+
+    n_members=0
+    shopt -s nullglob
+    for o in /tmp/members/*.o; do
+        bn="$(basename "$o" .o)"
+        out_dir="/tmp/new_decomp/$bn"
+        mkdir -p "$out_dir"
+        n_members=$((n_members + 1))
+        log "  ghidra: $bn"
+        DECOMP_OUT="$out_dir" "$GHIDRA_HOME/support/analyzeHeadless" \
+            /tmp/proj "p_${bn}" \
+            -import "$o" \
+            -loader ElfLoader \
+            -processor "RISCV:LE:32:default" \
+            -scriptPath "$REPO_ROOT/scripts" \
+            -postScript DecompileDump.py \
+            -deleteProject \
+            > "/tmp/ghidra_${bn}.log" 2>&1 \
+            || log "  WARN ghidra non-zero on $bn"
+        produced=$(find "$out_dir" -type f -name '*.c' 2>/dev/null | wc -l)
+        log "    -> ${produced} .c files produced"
+        if [ "$produced" -eq 0 ]; then
+            log "    ---- ghidra log for $bn (last 40 lines) ----"
+            tail -n 40 "/tmp/ghidra_${bn}.log" | sed 's/^/    | /' >&2 || true
+            log "    -------------------------------------------"
+        fi
+    done
+    shopt -u nullglob
+
+    total_produced=$(find /tmp/new_decomp -type f -name '*.c' 2>/dev/null | wc -l)
+    log "Total .c files produced across $n_members members: $total_produced"
+    if [ "$total_produced" -eq 0 ]; then
+        log "ERROR: Ghidra produced zero .c files for upstream $sha — refusing"
+        log "       to mark commit as processed or push an empty 'no changes'"
+        log "       commit. Aborting run so future iters can diagnose."
+        echo "::error::Ghidra produced 0 .c files for upstream $sha"
+        exit 1
+    fi
+
+    output_root="$REPO_ROOT/$OUTPUT_DIR"
+    mkdir -p "$output_root"
+
+    # Write/update files whose body changed
+    while IFS= read -r newfile; do
+        rel="${newfile#/tmp/new_decomp/}"
+        existing="$output_root/$rel"
+        if [ -f "$existing" ]; then
+            existing_body="$(strip_header "$existing")"
+            new_body="$(cat "$newfile")"
+            if [ "$new_body" = "$existing_body" ]; then
+                continue
+            fi
+        fi
+        mkdir -p "$(dirname "$existing")"
+        member_bn="${rel%%/*}"
+        fn_bn="$(basename "$rel" .c)"
+        {
+            printf '/*\n'
+            printf ' * Last changed at upstream commit %s\n' "$sha"
+            printf ' * https://github.com/%s/commit/%s\n' "$UPSTREAM_REPO" "$sha"
+            printf ' * Upstream date: %s\n' "$date_iso"
+            printf ' * Upstream subject: %s\n' "$subject"
+            printf ' * Source: %s \xe2\x86\x92 %s.o \xe2\x86\x92 %s\n' "$TARGET_FILE" "$member_bn" "$fn_bn"
+            printf ' *\n'
+            printf ' * (C) Espressif Systems, Apache License 2.0.\n'
+            printf ' * Derivative work (this file): mechanical decompile via Ghidra (NSA, Apache 2.0).\n'
+            printf ' * Decompiler output may be incomplete or differ from original semantics.\n'
+            printf ' */\n'
+            cat "$newfile"
+        } > "$existing"
+    done < <(find /tmp/new_decomp -type f -name '*.c' 2>/dev/null)
+
+    # Remove existing .c files that no longer have a counterpart in the new decompile
+    if [ -d "$output_root" ]; then
+        while IFS= read -r existing; do
+            [ -f "$existing" ] || continue
+            rel="${existing#$output_root/}"
+            if [ ! -f "/tmp/new_decomp/$rel" ]; then
+                rm -f "$existing"
+            fi
+        done < <(find "$output_root" -type f -name '*.c' 2>/dev/null)
+    fi
+
+    touch "$done_file"
+    cd "$REPO_ROOT"
+    git add -A processed "$OUTPUT_DIR"
+
+    if git diff --cached --quiet -- "$OUTPUT_DIR"; then
+        msg_summary="no functional changes since previous"
+    else
+        n_changed="$(git diff --cached --name-only -- "$OUTPUT_DIR" | wc -l)"
+        msg_summary="${n_changed} files changed"
+    fi
+
+    git commit -m "decompile: upstream $sha ($date_short) — $msg_summary" \
+               -m "Upstream commit: https://github.com/${UPSTREAM_REPO}/commit/$sha" \
+               -m "Upstream subject: $subject" \
+               -m ".o members decompiled: $n_members"
+
+    git push origin HEAD
+    processed_count=$((processed_count + 1))
+done
+
+log "Done. Processed $processed_count commits this run."
